@@ -20,7 +20,7 @@ def plot_all_templates():
     n_templates = len(to_plot)
     n_rows = int(np.ceil(np.sqrt(n_templates)))
     n_cols = int(np.ceil(n_templates / n_rows))
-    fig, axs = plt.subplots(n_rows, n_cols, figsize=(6 * n_rows, 5 * n_cols))
+    fig, axs = plt.subplots(n_rows, n_cols, figsize=(6 * n_cols, 5 * n_rows))
     fig.tight_layout()
     for i, tpl in enumerate(to_plot):
         row_idx = i % n_rows
@@ -67,8 +67,11 @@ def template_tile(tpl, ax=None, fig=None):
 
     (x_start, y_start, x_dim, y_dim) = ax.get_position().bounds
 
+    # A surface comes back as a path, a volume as an array
+    tpl_img = get_image_and_mask(tpl)
+
     axes_kwargs = {}
-    if tpl in ("fsaverage", "fsLR"):
+    if not isinstance(tpl_img, np.ndarray):
         axes_kwargs["projection"] = "3d"
         axes_kwargs["rasterized"] = True
 
@@ -77,7 +80,7 @@ def template_tile(tpl, ax=None, fig=None):
         **axes_kwargs,
     )
 
-    template_view(tpl, img_ax)
+    template_view(tpl_img, img_ax)
 
     ax.add_patch(patch_outer)
     ax.add_patch(patch_inner)
@@ -137,44 +140,51 @@ def search_for_surfaces(query, search_key, search_vals):
     return path
 
 
+def first_cohort(tpl):
+    """
+    The first cohort of a template, or None for templates without cohorts.
+    """
+    cohorts = tflow.get_metadata(tpl).get("cohort", {})
+    return min(int(cohort) for cohort in cohorts) if cohorts else None
+
+
 def get_image_and_mask(tpl):
     """
     Fetch an image and a mask for plotting a template.
+
+    Templates with surfaces are shown with a surface (its path is returned),
+    the others with a masked volume (its data array is returned).
     """
+    cohort = first_cohort(tpl)
 
-    if tpl in ("fsaverage", "fsLR"):
-        surf_query = {
-            "template": tpl,
-            "hemi": "R",
-            "density": ["10k", "32k"],
-            "desc": None,
-            "space": None,
-        }
-        priority_list_surf = ("inflated", "pial", "sphere")
-        return search_for_surfaces(surf_query, "suffix", priority_list_surf)
+    surf_query = {
+        "template": tpl,
+        "cohort": cohort,
+        "hemi": "R",
+        "density": ["10k", "32k"],
+        "desc": None,
+        "space": None,
+        "extension": ".surf.gii",
+    }
+    priority_list_surf = ("inflated", "pial", "sphere")
+    surf_path = search_for_surfaces(surf_query, "suffix", priority_list_surf)
+    if surf_path:
+        return surf_path[0] if isinstance(surf_path, list) else surf_path
 
-    priority_list_vol = ("T1w", "T2w", "T1map", "T2star", "PDw")
+    priority_list_vol = ("T1w", "T2w", "T1map", "T2starw", "PDw")
     img_query = {
         "template": tpl,
-        "cohort": [None, 1],
-        "resolution": [None, 1],
+        "cohort": cohort,
+        "resolution": 1,
+        "extension": ".nii.gz",
     }
 
     tpl_img_path = []
-    tpl_mask_path = None
     for suffix in priority_list_vol:
         tpl_img_path = tflow.get(**img_query, suffix=suffix, desc=None)
 
         if not tpl_img_path:
             tpl_img_path = tflow.get(**img_query, suffix=suffix, desc="brain")
-
-        tpl_mask_path = (
-            tflow.get(**img_query, suffix="mask", desc="brain", hemi=None, atlas=None)
-            or None
-        )
-
-        if isinstance(tpl_mask_path, list):
-            tpl_mask_path = tpl_mask_path[0]
 
         if tpl_img_path:
             break
@@ -183,22 +193,35 @@ def get_image_and_mask(tpl):
         tpl_img_path = tpl_img_path[0]
 
     tpl_img = nb.load(tpl_img_path).get_fdata()
-    if tpl_mask_path is not None:
+
+    # Brain masks of any resolution: the first one on the image's grid is applied
+    # (no mask on that grid: skip masking)
+    tpl_mask_paths = tflow.get(
+        tpl,
+        cohort=cohort,
+        suffix="mask",
+        desc="brain",
+        hemi=None,
+        atlas=None,
+        extension=".nii.gz",
+    )
+    if not isinstance(tpl_mask_paths, list):
+        tpl_mask_paths = [tpl_mask_paths]
+
+    for tpl_mask_path in tpl_mask_paths:
         tpl_mask = np.asanyarray(nb.load(tpl_mask_path).dataobj) > 0.0
-        # mask and template dimension mismatch: skip masking
         if tpl_img.shape == tpl_mask.shape:
             tpl_img[~tpl_mask] = 0.0
+            break
 
     return tpl_img
 
 
-def template_view(tpl, ax):
+def template_view(tpl_img, ax):
     """
-    Obtain a view on a template.
+    Obtain a view on a template image (a surface path or a volume array).
     """
-    tpl_img = get_image_and_mask(tpl)
-
-    if tpl in ("fsaverage", "fsLR"):
+    if not isinstance(tpl_img, np.ndarray):
         ax.set_facecolor("black")
         plot_surf(
             surf_mesh=str(tpl_img),
